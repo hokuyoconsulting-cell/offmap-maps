@@ -1,0 +1,100 @@
+name: maps
+
+# copy    : Googleドライブの今の地図を、そのまま公開の置き場へ写す
+# test    : 地図を作り直して大きさを確かめるだけ（公開の地図は変えない）
+# rebuild : 作り直して、公開の地図を入れ替える（毎月自動）
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [copy, test, rebuild]
+        default: copy
+  schedule:
+    - cron: '17 17 2 * *'
+
+permissions:
+  contents: write
+
+concurrency: maps
+
+jobs:
+  maps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: maps-v1
+      MODE: ${{ github.event_name == 'schedule' && 'rebuild' || inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Copy from Google Drive
+        if: env.MODE == 'copy'
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          get() { curl -fsSL --retry 3 -o "out/$1" "https://drive.usercontent.google.com/download?id=$2&export=download&confirm=t"; }
+          get japan_vector_new4.pmtiles 1qSZ2ZB3NWtjLV5iEatQyEgBz4Xec1Yh4
+          get kobe_detail_none.pmtiles 19Xh5az8YbeM6_uerjQvjjcuZPlIgt80i
+          get osaka_north_none.pmtiles 1Met0utHDcwwMiw06uqOUbxr8Zg0S5zoL
+          get osaka_south_none.pmtiles 19gZlI0m6veaISMY015OfZH_BB2cj8CrH
+          get osaka_east_none.pmtiles 12rFecFqSaIGRWQhkJrr1ZtyxBRGi2kic
+
+      - name: Set up Java
+        if: env.MODE != 'copy'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Rebuild from OpenStreetMap
+        if: env.MODE != 'copy'
+        run: |
+          set -euo pipefail
+          mkdir -p old out data
+          gh release download "$TAG" --dir old --pattern '*.pmtiles'
+          curl -fsSL --retry 3 -o planetiler.jar https://github.com/onthegomap/planetiler/releases/download/v0.10.2/planetiler.jar
+          bounds() { python3 -c "import struct,sys; b=open(sys.argv[1],'rb').read(127); print(','.join(str(v/1e7) for v in struct.unpack('<4i', b[102:118])))" "$1"; }
+          build() {
+            java -Xmx10g -jar planetiler.jar --download --force \
+              --osm_url="$2" --osm_path="data/$3.osm.pbf" \
+              --bounds="$(bounds old/$1)" --minzoom="$4" --maxzoom="$5" \
+              --tile_compression=none --output="out/$1"
+          }
+          KANSAI=https://download.geofabrik.de/asia/japan/kansai-latest.osm.pbf
+          for f in kobe_detail_none osaka_north_none osaka_south_none osaka_east_none; do
+            build $f.pmtiles $KANSAI kansai 12 16
+          done
+          build japan_vector_new4.pmtiles https://download.geofabrik.de/asia/japan-latest.osm.pbf japan 0 8
+
+      - name: Check files
+        run: |
+          set -euo pipefail
+          for f in japan_vector_new4 kobe_detail_none osaka_north_none osaka_south_none osaka_east_none; do
+            p="out/$f.pmtiles"
+            test "$(head -c 7 "$p")" = "PMTiles"
+            new=$(stat -c %s "$p")
+            test "$new" -gt 1000000
+            if [ -f "old/$f.pmtiles" ]; then
+              old=$(stat -c %s "old/$f.pmtiles")
+              echo "$f old=$old new=$new"
+              test "$new" -gt $((old * 6 / 10))
+              test "$new" -lt $((old * 16 / 10))
+            else
+              echo "$f new=$new"
+            fi
+          done
+
+      - name: Publish
+        if: env.MODE != 'test'
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "OFF-MAP maps" --notes "地図データ © OpenMapTiles © OpenStreetMap contributors"
+          gh release upload "$TAG" out/*.pmtiles --clobber
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "$(date -u +%F) $MODE" >> build-log.txt
+          git add build-log.txt
+          git commit -m "maps: $MODE"
+          git push
