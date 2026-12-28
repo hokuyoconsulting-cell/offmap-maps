@@ -3,12 +3,13 @@ name: maps
 # copy    : Googleドライブの今の地図を、そのまま公開の置き場へ写す
 # test    : 地図を作り直して大きさを確かめるだけ（公開の地図は変えない）
 # rebuild : 作り直して、公開の地図を入れ替える（毎月自動）
+# sort    : 公開中の地図の並びだけを直す
 on:
   workflow_dispatch:
     inputs:
       mode:
         type: choice
-        options: [copy, test, rebuild]
+        options: [copy, test, rebuild, sort]
         default: copy
   schedule:
     - cron: '17 17 2 * *'
@@ -42,14 +43,14 @@ jobs:
           get osaka_east_none.pmtiles 12rFecFqSaIGRWQhkJrr1ZtyxBRGi2kic
 
       - name: Set up Java
-        if: env.MODE != 'copy'
+        if: env.MODE == 'test' || env.MODE == 'rebuild'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Rebuild from OpenStreetMap
-        if: env.MODE != 'copy'
+        if: env.MODE == 'test' || env.MODE == 'rebuild'
         run: |
           set -euo pipefail
           mkdir -p old out data
@@ -72,12 +73,50 @@ jobs:
           done
           build japan_vector_new4.pmtiles https://download.geofabrik.de/asia/japan-latest.osm.pbf japan 0 8
 
+      - name: Download published maps
+        if: env.MODE == 'sort'
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          gh release download "$TAG" --dir out --pattern '*.pmtiles'
+
+      # アプリは、中身が番号順に並んだ地図しか開けない
+      - name: Sort tiles
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --break-system-packages pmtiles==3.8.2
+          python3 - <<'PY'
+          import glob, os
+          from pmtiles.reader import Reader, MmapSource, all_tiles
+          from pmtiles.tile import zxy_to_tileid
+          from pmtiles.writer import Writer
+
+          for path in glob.glob("out/*.pmtiles"):
+              with open(path, "rb") as f:
+                  source = MmapSource(f)
+                  reader = Reader(source)
+                  header = reader.header()
+                  if header["clustered"]:
+                      continue
+                  metadata = reader.metadata()
+                  tiles = sorted((zxy_to_tileid(*zxy), data) for zxy, data in all_tiles(source))
+              with open(path + ".sorted", "wb") as f:
+                  writer = Writer(f)
+                  for tileid, data in tiles:
+                      writer.write_tile(tileid, data)
+                  writer.finalize(header, metadata)
+              os.replace(path + ".sorted", path)
+              print("sorted", path, len(tiles))
+          PY
+
       - name: Check files
         run: |
           set -euo pipefail
           for f in japan_vector_new4 kobe_detail_none osaka_north_none osaka_south_none osaka_east_none; do
             p="out/$f.pmtiles"
             test "$(head -c 7 "$p")" = "PMTiles"
+            # 並んでいない地図は公開しない
+            test "$(od -An -tu1 -j96 -N1 "$p" | tr -d ' ')" = "1"
             new=$(stat -c %s "$p")
             test "$new" -gt 1000000
             if [ -f "old/$f.pmtiles" ]; then
