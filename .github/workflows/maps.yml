@@ -55,7 +55,11 @@ jobs:
           mkdir -p old out data
           gh release download "$TAG" --dir old --pattern '*.pmtiles'
           curl -fsSL --retry 3 -o planetiler.jar https://github.com/onthegomap/planetiler/releases/download/v0.10.2/planetiler.jar
-          bounds() { python3 -c "import struct,sys; b=open(sys.argv[1],'rb').read(127); print(','.join(str(v/1e7) for v in struct.unpack('<4i', b[102:118])))" "$1"; }
+          bounds() {
+            # 大阪南は田尻町・阪南市・岬町まで入るように範囲を決めておく
+            if [ "$1" = old/osaka_south_none.pmtiles ]; then echo 135.09,34.25,135.6,34.6; return; fi
+            python3 -c "import struct,sys; b=open(sys.argv[1],'rb').read(127); print(','.join(str(v/1e7) for v in struct.unpack('<4i', b[102:118])))" "$1"
+          }
           build() {
             java -Xmx10g -jar planetiler.jar --download --force \
               --osm_url="$2" --osm_path="data/$3.osm.pbf" \
